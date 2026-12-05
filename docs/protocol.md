@@ -67,6 +67,31 @@ WARN native: Steam Link 注视方向超出人眼范围，已丢弃 N 帧：原�
 的动作）就能判定是上表哪一行，再决定是翻 z 轴还是减去头部原点。**在真机取值确认前，
 不要把这些坐标硬编码成「某个方向就是对的」。**
 
+### 取值用的诊断行（0.1.3，临时）
+
+闸门只能抓住「明显离谱」的那一档；2026-12-05 的第二次真机测试里闸门一次都没触发，
+说明方向落在「像人眼但常年 ≥30°」的灰色地带——照样会被 30° 满量程夹成 1。所以 0.1.3
+每 5 秒打两行诊断（ASCII，各自约 82 字节，避开宿主 192 字节的日志缓冲）：
+
+```
+INFO native: Steam Link: [gaze] 450/450 p=(0.021,-0.004,2.145) |p|=2.145 -Z:yaw=179.4,pitch=-0.1 +Z:yaw=0.6
+INFO native: Steam Link: [gaze] alt cv3=(0.020,0.000,1.000) dot=0.021 LX=0.210 LY=-0.030 RX=0.220 RY=-0.040
+```
+
+- 第一行 `450/450` = 本周期写帧数 / 其中真正发出方向位的帧数。后者长期为 0 说明是
+  「没收到注视消息」或「全被闸门拦了」，不是坐标系算错。
+- `-Z:yaw` 是当前实现的口径，`+Z:yaw` 是翻过 z 的另一读法；两者相差 180°。哪个跟着
+  眼动平滑变化，哪个就是对的。
+- `|p|` 是注视点离原点的距离。头部局部时它等于注视距离（0.3~10 m）；若它随头部位置
+  漂移、且 `p` 的 y 分量常年停在 1.5 附近，原点就在房间地面。
+- `cv3=(…)` 是 `/tracking/eye/CenterVecFull`，`dot` 是它与 normalize(注视点) 的点积。
+  **dot≈1 说明两者是同一条射线**（坐标系一致，问题只在 +Z/-Z 或原点平移）；
+  差得远说明注视点根本不是头部局部的东西。
+- 第二行的 `LX/LY/RX/RY` 是 Valve 自己算好的归一化眼球偏转。它平滑而注视点算出的角度
+  常年 >30°，基本就锁定「原点不在头部」。
+
+这三条凑齐，坐标系不用猜也能定下来。确认后这行日志改成 `debug` 开关或删掉。
+
 ### 面捕（头显里开启 “Share Face tracking data”）
 
 `/sl/xrfb/facew/<名>`，1 × float，权重语义为 **Meta Quest 面捕（XR Faceblend，
@@ -113,14 +138,16 @@ WARN native: Steam Link 注视方向超出人眼范围，已丢弃 N 帧：原�
 | ToungeTipInterdental / TongueTipInterdental | **不映射**（UE 88 形状里没有对应项），两种拼写都按已知地址接受 |
 | EyesLookDown/Left/Right/Up × L/R | **不使用**（注视以 `/sl/eyeTrackedGazePoint` 为准），忽略并计数 |
 
-真机日志确认 Valve 实际发送的是拼错的 `/sl/xrfb/facew/ToungeTipInterdental`
-（`Tounge`，不是 `Tongue`）。本模块同时接受正确拼写 `TongueTipInterdental`，
-两种都不会计入未知地址；Valve 以后修掉拼写或继续保留都能工作。该系数在 Unified
-Expressions 里没有对应形状，因此只接收、不驱动表情。
+真机日志确认 Valve 把 `Tongue` 拼成了 `Tounge`，并且**不止一条**：2026-12-05 的诊断包
+里 `/sl/xrfb/facew/ToungeTipAlveolar` 每帧都来（`ToungeTipInterdental` 也在）。0.1.2 起
+在查表前统一把 `Tounge` 改回 `Tongue`，所以两张表、文档都只写正确拼写；`TongueTipAlveolar`
+因此能正常驱动 `TongueCurlUp`，`TongueTipInterdental` 在 Unified Expressions 里没有对应
+形状，只接收不驱动。
 
-上游字典还提到可能存在的 `FrontDorsalPalate`、`MidDorsalPalate`、
-`BackDorsalVelar`（注释掉，未映射到 UE）。【未确认是否真的发送；若发送会计入未知地址，
-日志每 5 秒最多提示一次】
+`FrontDorsalPalate`、`MidDorsalPalate`、`BackDorsalVelar`（上游注释掉、未映射到 UE）
+真机确认 **Valve 确实在发**：0.1.2 上线后未知地址就从 `ToungeTipAlveolar` 换成了
+`FrontDorsalPalate`，约 200 条/秒。它们同样是「已知地址、无形状」，收下并计入
+`known_ignored`，不再刷未知地址告警。
 
 上游模块还有两处自标 “?? fix some weird ft things need to check” 的后处理：
 `MouthUpperDeepen* = max(0, MouthUpperUp* − NoseSneer*)` 与

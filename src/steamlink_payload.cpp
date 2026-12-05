@@ -15,6 +15,13 @@ namespace {
 constexpr std::string_view kGazePointAddress = "/sl/eyeTrackedGazePoint";
 constexpr std::string_view kEyesClosedLeft = "/sl/xrfb/facew/EyesClosedL";
 constexpr std::string_view kEyesClosedRight = "/sl/xrfb/facew/EyesClosedR";
+// 同一份眼动的另外两种编码（只用于诊断日志，不驱动输出）：
+// 头像参数是 Valve 自己算好的归一化眼球偏转，CenterVecFull 疑似视线单位向量。
+constexpr std::string_view kEyeParamAddress[4] = {
+    "/avatar/parameters/LeftEyeX", "/avatar/parameters/LeftEyeY",
+    "/avatar/parameters/RightEyeX", "/avatar/parameters/RightEyeY",
+};
+constexpr std::string_view kCenterVecAddress = "/tracking/eye/CenterVecFull";
 
 // 注视方向置信度：Quest 眼动是设备级追踪，但 /sl/eyeTrackedGazePoint 是
 // **融合后的单一注视射线**，左右眼共用，逐眼独立方向未确认（见 docs/protocol.md）。
@@ -54,6 +61,11 @@ constexpr std::string_view kIgnoredFacew[] = {
     "/sl/xrfb/facew/EyesLookRightL", "/sl/xrfb/facew/EyesLookRightR",
     "/sl/xrfb/facew/EyesLookUpL",    "/sl/xrfb/facew/EyesLookUpR",
     "/sl/xrfb/facew/TongueTipInterdental",
+    // 舌面三处（上颚前/中/后）。Unified Expressions 里没有对应形状，上游只在字典里
+    // 注释过、没映射；真机日志确认 Valve 确实在发（0.1.2 之后未知地址就换成了
+    // FrontDorsalPalate），所以按已知地址收下，不再计入未知。
+    "/sl/xrfb/facew/FrontDorsalPalate", "/sl/xrfb/facew/MidDorsalPalate",
+    "/sl/xrfb/facew/BackDorsalVelar",
 };
 
 // clang-format off
@@ -210,6 +222,30 @@ void MergeMessage(const OscMessage& message, FrameState& state, Stats& stats,
         MergeEyelid(address, message, state, stats);
         return;
     }
+    // 诊断用旁路：同一份眼动的另外两种编码。照旧算 known_ignored，不参与驱动。
+    if (address == kCenterVecAddress) {
+        state.center_vec_args = message.arguments.size();
+        for (std::size_t i = 0; i < 3 && i < message.arguments.size(); ++i) {
+            // 方向向量有负分量，CleanUnit 的 [0,1] 裁剪会把下半球吃掉，只做有限性检查。
+            const float value =
+                Numeric(message.arguments[i]) ? message.arguments[i].AsFloat(0.0f) : 0.0f;
+            state.center_vec[i] = std::isfinite(value) ? value : 0.0f;
+        }
+        ++stats.known_ignored;
+        return;
+    }
+    for (std::size_t i = 0; i < 4; ++i) {
+        if (address != kEyeParamAddress[i]) {
+            continue;
+        }
+        if (!message.arguments.empty() && Numeric(message.arguments[0])) {
+            // 头像参数是 [-1,1] 的偏转量，CleanUnit 的 [0,1] 裁剪会削掉一半，这里不洗。
+            state.eye_param[i] = message.arguments[0].AsFloat(0.0f);
+            state.eye_param_valid[i] = std::isfinite(state.eye_param[i]);
+        }
+        ++stats.known_ignored;
+        return;
+    }
     if (message.arguments.empty() || !Numeric(message.arguments[0])) {
         ++stats.malformed;
         return;
@@ -273,6 +309,7 @@ float Openness(float closed, float squint) {
 
 void WriteFrame(const FrameState& state, const fgb::kit::ShapeTable& table, FgbFrameSlot* slot,
                 std::uint64_t now_ns, Stats& stats) {
+    ++stats.frames;
     slot->attributes |= FGB_ATTR_EXPRESSION;
     for (std::size_t i = 0; i < kShapeSlots; ++i) {
         const float value = state.shapes[i];
@@ -337,6 +374,7 @@ void WriteFrame(const FrameState& state, const fgb::kit::ShapeTable& table, FgbF
     }
 
     slot->attributes |= FGB_ATTR_LEFT_GAZE | FGB_ATTR_RIGHT_GAZE | FGB_ATTR_COMBINED_GAZE;
+    ++stats.gaze_published;
     slot->left_eye.gaze_dir[0] = direction[0];
     slot->left_eye.gaze_dir[1] = direction[1];
     slot->left_eye.gaze_dir[2] = direction[2];

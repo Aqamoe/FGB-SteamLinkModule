@@ -249,6 +249,37 @@ int main() {
         CHECK((normal_slot.attributes & FGB_ATTR_COMBINED_GAZE) != 0);
     }
 
+    // ---- 诊断旁路：CenterVecFull 与头像眼动参数原样留下，但不能顺手驱动眼球 ----
+    {
+        FrameState state{};
+        Stats stats{};
+        Merge(FloatMessage("/tracking/eye/CenterVecFull", {0.1f, -0.2f, 0.97f}), state, stats);
+        CHECK_EQ(state.center_vec_args, static_cast<std::size_t>(3));
+        CHECK_NEAR(state.center_vec[1], -0.2f, 1e-6);
+        Merge(FloatMessage("/avatar/parameters/RightEyeY", {-0.25f}), state, stats);
+        CHECK(state.eye_param_valid[3]);
+        // 头像参数是 [-1,1] 的偏转量，负半边不能被 CleanUnit 的 [0,1] 裁剪吃掉
+        CHECK_NEAR(state.eye_param[3], -0.25f, 1e-6);
+        CHECK_NEAR(state.shapes[steamlink::ShapeSlot("EyeSquintRight")], 0.0f, 1e-6);
+        // 只有诊断数据、没有注视点：方向位照样不许置
+        FgbFrameSlot slot{};
+        slot.struct_size = sizeof(FgbFrameSlot);
+        slot.abi_version = FGB_MODULE_ABI_V2;
+        slot.shape_count = FGB_MAX_SHAPES;
+        steamlink::WriteFrame(state, table, &slot, kNow, stats);
+        CHECK((slot.attributes & (FGB_ATTR_LEFT_GAZE | FGB_ATTR_RIGHT_GAZE |
+                                  FGB_ATTR_COMBINED_GAZE)) == 0);
+
+        // 舌面三处：真机在发，已知地址、无 UE 形状，只计 known_ignored
+        FrameState palate_state{};
+        Stats palate{};
+        Merge(FloatMessage("/sl/xrfb/facew/FrontDorsalPalate", {0.5f}), palate_state, palate);
+        Merge(FloatMessage("/sl/xrfb/facew/MidDorsalPalate", {0.5f}), palate_state, palate);
+        Merge(FloatMessage("/sl/xrfb/facew/BackDorsalVelar", {0.5f}), palate_state, palate);
+        CHECK_EQ(palate.known_ignored, static_cast<std::size_t>(3));
+        CHECK_EQ(palate.unknown, static_cast<std::size_t>(0));
+    }
+
     // ---- 注视超过 500ms 未更新：停止输出方向，不沿用旧值 ----
     {
         constexpr std::uint64_t t0 = 1'000'000'000ull;

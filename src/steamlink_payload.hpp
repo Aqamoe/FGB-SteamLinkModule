@@ -33,6 +33,15 @@ struct FrameState {
     std::uint64_t gaze_ns = 0;  // 最近一次注视点消息的宿主时刻
     bool gaze_valid = false;    // 最近一次注视点消息可用（参数齐全且有限）
 
+    // ---- 以下只用于诊断日志，不参与数据通路 ----
+    // Valve 同时发的同一份眼动的另外两种编码：头像参数 LeftEyeX/Y、RightEyeX/Y，
+    // 以及 /tracking/eye/CenterVecFull。和注视点放在同一行日志里，就能直接看出
+    // 「注视点的坐标系」到底是不是本模块假设的头部局部，不必再猜。
+    float eye_param[4] = {0.0f, 0.0f, 0.0f, 0.0f};  // 左X 左Y 右X 右Y
+    bool eye_param_valid[4] = {false, false, false, false};
+    float center_vec[3] = {0.0f, 0.0f, 0.0f};
+    std::size_t center_vec_args = 0;  // 0 = 没收到；记录实际参数个数，别假设是 3 个
+
     void Reset() { *this = FrameState{}; }
 };
 
@@ -52,6 +61,11 @@ struct Stats {
     float reject_point[3] = {0.0f, 0.0f, 0.0f};
     float reject_yaw_deg = 0.0f;
     float reject_pitch_deg = 0.0f;
+
+    // 诊断：写帧次数与真正发出方向位的次数。两者差得远说明是「收到了但没敢发」，
+    // 全都为 0 说明根本没收到注视消息——日志里要分得清这两种情况。
+    std::size_t frames = 0;
+    std::size_t gaze_published = 0;
 };
 
 // 解析一个 UDP 数据报（单消息或 #bundle，允许多条消息）并合并进 state。

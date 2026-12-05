@@ -18,12 +18,76 @@ namespace {
 constexpr std::uint16_t kDefaultPort = 9015;
 constexpr std::uint64_t kNoDataTimeoutNs = 10ull * 1000ull * 1000ull * 1000ull;
 constexpr std::uint64_t kWarnIntervalNs = 5ull * 1000ull * 1000ull * 1000ull;
+// 眼动诊断日志的节拍。5 s 一条，一小时的 engine.log 多 720 行，诊断够用、不刷屏。
+constexpr std::uint64_t kGazeDiagIntervalNs = 5ull * 1000ull * 1000ull * 1000ull;
 
 // 日志里的浮点数：std::to_string 会给 6 位小数，坐标看不出重点还把长度翻倍。
 std::string Fixed(float value, int decimals) {
     char buffer[32];
     std::snprintf(buffer, sizeof(buffer), "%.*f", decimals, static_cast<double>(value));
     return std::string{buffer};
+}
+
+constexpr float kRadToDeg = 57.29577951308232f;
+
+// 眼动诊断：同一份眼动在 Valve 那边的三种编码并排打出来。只看注视点永远分不清
+// 「头部局部」这个假设对不对，旁边摆上 Valve 自己算好的头像偏转量才有标尺。
+//
+// 拆成两条是有原因的：宿主给模块日志的缓冲区只有 FGB_HOST_SHM_LOG_TEXT = 192 字节，
+// 而中文一个字 3 字节——一条长日志会被截断在半个汉字上。两条都用 ASCII 写数值，
+// 各自控制在 150 字节以内。
+std::string GazeDiagPoint(const steamlink::FrameState& state, std::size_t published,
+                          std::size_t frames) {
+    std::string line = "[gaze] " + std::to_string(published) + "/" + std::to_string(frames);
+    if (!state.gaze_valid) {
+        line += " no /sl/eyeTrackedGazePoint";
+        return line;
+    }
+    const float x   = state.gaze_point[0];
+    const float y   = state.gaze_point[1];
+    const float z   = state.gaze_point[2];
+    const float len = std::sqrt(x * x + y * y + z * z);
+    if (!(len > 1e-6f)) {
+        line += " zero vector";
+        return line;
+    }
+    const float nx = x / len;
+    const float ny = y / len;
+    const float nz = z / len;
+    const float ny_clamped = ny > 1.0f ? 1.0f : (ny < -1.0f ? -1.0f : ny);
+    // 俯仰与 z 的朝向无关；偏航差一个 180° 翻面，所以两种朝向都写出来
+    const float yaw_minus_z = std::atan2(nx, -nz) * kRadToDeg;
+    const float yaw_plus_z  = std::atan2(nx, nz) * kRadToDeg;
+    const float pitch       = std::asin(ny_clamped) * kRadToDeg;
+    return line + " p=(" + Fixed(x, 3) + "," + Fixed(y, 3) + "," + Fixed(z, 3) + ") |p|=" +
+           Fixed(len, 3) + " -Z:yaw=" + Fixed(yaw_minus_z, 1) + ",pitch=" + Fixed(pitch, 1) +
+           " +Z:yaw=" + Fixed(yaw_plus_z, 1);
+}
+
+// 对照组：CenterVecFull 与头像参数。点积≈1 说明注视点和 CenterVecFull 是同一条射线
+// （坐标系一致）；差得远说明注视点不是头部局部的东西。头像参数若平滑而注视点算出的
+// 角度常年 >30°，答案就是「原点不在头部」。
+std::string GazeDiagAlt(const steamlink::FrameState& state) {
+    constexpr const char* kNames[4] = {"LX", "LY", "RX", "RY"};
+    std::string line = "[gaze] alt";
+    if (state.center_vec_args > 0) {
+        const float cx  = state.center_vec[0];
+        const float cy  = state.center_vec[1];
+        const float cz  = state.center_vec[2];
+        const float x   = state.gaze_point[0];
+        const float y   = state.gaze_point[1];
+        const float z   = state.gaze_point[2];
+        const float len = std::sqrt(x * x + y * y + z * z);
+        const float dot = len > 1e-6f ? (x * cx + y * cy + z * cz) / len : 0.0f;
+        line += " cv" + std::to_string(state.center_vec_args) + "=(" + Fixed(cx, 3) + "," +
+                Fixed(cy, 3) + "," + Fixed(cz, 3) + ") dot=" + Fixed(dot, 3);
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (state.eye_param_valid[i]) {
+            line += std::string{" "} + kNames[i] + "=" + Fixed(state.eye_param[i], 3);
+        }
+    }
+    return line;
 }
 
 class SteamLinkSource : public fgb::kit::IModuleSource {
@@ -121,6 +185,22 @@ public:
                       "°。若长期如此，说明 /sl/eyeTrackedGazePoint 的坐标系与本模块假设不符");
         }
 
+        // 眼动诊断：每 5 秒一行，把同一份眼动的三种编码并排打出来。
+        // 只看「注视点」永远分不清坐标系；同一帧里的头像参数（Valve 自己算好的
+        // 归一化偏转）和 CenterVecFull（疑似视线单位向量）就是标尺：
+        //   · 头像参数随眼睛平滑变化，而注视点算出的角度常年 >30° → 原点不在头部
+        //   · normalize(注视点) 与 CenterVecFull 差得远 → 注视点不是头部局部的射线
+        // 这条日志是临时诊断，坐标系确认后改成 debug 开关或删掉。
+        if (now_ns - gaze_diag_ns_ >= kGazeDiagIntervalNs) {
+            gaze_diag_ns_ = now_ns;
+            const std::size_t published = stats_.gaze_published - reported_gaze_published_;
+            const std::size_t frames    = stats_.frames - reported_frames_;
+            reported_gaze_published_    = stats_.gaze_published;
+            reported_frames_            = stats_.frames;
+            host.Info(GazeDiagPoint(state_, published, frames));
+            host.Info(GazeDiagAlt(state_));
+        }
+
         // 收包线程的时间戳可能比本帧 now_ns 晚几微秒（同一 steady_clock 的
         // 线程竞态），取较大值，避免 Kit 里 (now - last) 的无符号下溢。
         const std::uint64_t last_packet_ns = endpoint_.LastPacketNs();
@@ -152,6 +232,9 @@ private:
     std::size_t reported_unknown_ = 0;
     std::size_t reported_malformed_ = 0;
     std::size_t reported_gaze_rejected_ = 0;
+    std::uint64_t gaze_diag_ns_ = 0;
+    std::size_t reported_gaze_published_ = 0;
+    std::size_t reported_frames_ = 0;
 };
 
 } // namespace
