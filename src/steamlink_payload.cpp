@@ -37,17 +37,23 @@ constexpr std::string_view kPrefixTrackingEye = "/tracking/eye/";
 // 不能继续输出最后一次方向。
 constexpr std::uint64_t kGazeTimeoutNs = 500ull * 1000ull * 1000ull;
 
+// 人眼在头内的转动极限大约 ±50°，留 10° 余量。超出的「注视方向」不是眼动，
+// 是坐标系假设错了（原点不在头部、+Z 朝前、或根本不是方向）——见 docs/protocol.md
+// 的坐标系警告。此时宁可这一帧没有眼动，也不把眼球顶到眼角。
+constexpr float kMaxGazeAngleDeg = 60.0f;
+constexpr float kRadToDeg       = 57.29577951308232f;
+
 // 面捕里带眼球方向的 faceblend 项（EyesLook*）不使用：注视以眼动追踪的
 // /sl/eyeTrackedGazePoint 为准，两者同时输出会互相打架。
-// TongueTipInterdental 在 Unified Expressions 里没有对应形状，Valve 实际发的是
-// 拼错的 /sl/xrfb/facew/ToungeTipInterdental；两种拼写都当已知地址接受，
-// 避免拼写修正或保留哪个版本时变成未知地址告警。
+// TongueTipInterdental 在 Unified Expressions 里没有对应形状，但地址是已知的：
+// 收到就记一条 known_ignored，不进未知地址告警（Valve 的 Tounge 拼写由
+// CanonicalAddress 先修正，所以这里只写正确拼写）。
 constexpr std::string_view kIgnoredFacew[] = {
-    "/sl/xrfb/facew/EyesLookDownL",        "/sl/xrfb/facew/EyesLookDownR",
-    "/sl/xrfb/facew/EyesLookLeftL",        "/sl/xrfb/facew/EyesLookLeftR",
-    "/sl/xrfb/facew/EyesLookRightL",       "/sl/xrfb/facew/EyesLookRightR",
-    "/sl/xrfb/facew/EyesLookUpL",          "/sl/xrfb/facew/EyesLookUpR",
-    "/sl/xrfb/facew/ToungeTipInterdental", "/sl/xrfb/facew/TongueTipInterdental",
+    "/sl/xrfb/facew/EyesLookDownL",  "/sl/xrfb/facew/EyesLookDownR",
+    "/sl/xrfb/facew/EyesLookLeftL",  "/sl/xrfb/facew/EyesLookLeftR",
+    "/sl/xrfb/facew/EyesLookRightL", "/sl/xrfb/facew/EyesLookRightR",
+    "/sl/xrfb/facew/EyesLookUpL",    "/sl/xrfb/facew/EyesLookUpR",
+    "/sl/xrfb/facew/TongueTipInterdental",
 };
 
 // clang-format off
@@ -116,6 +122,20 @@ bool Numeric(const OscArgument& argument) {
            argument.type == fgb::kit::OscType::Double;
 }
 
+// Valve 把 Tongue 写成 Tounge（真机日志里 /sl/xrfb/facew/ToungeTipAlveolar 每帧一条），
+// 已经在 0.1.1 单独给 ToungeTipInterdental 开过后门。与其一条条加例外，不如在查表前
+// 把已知的拼写错误统一改回正确写法：映射表、忽略表、文档都只写正确拼写，Valve 以后
+// 修不修这条地址都能工作。只有真遇到错误拼写才分配字符串。
+std::string_view CanonicalAddress(std::string_view address, std::string& scratch) {
+    const std::size_t typo = address.find("Tounge");
+    if (typo == std::string_view::npos) {
+        return address;
+    }
+    scratch.assign(address);
+    scratch.replace(typo, 6, "Tongue");
+    return std::string_view{scratch};
+}
+
 void MergeGazePoint(const OscMessage& message, FrameState& state, Stats& stats,
                     std::uint64_t now_ns) {
     if (message.arguments.size() < 3 || !Numeric(message.arguments[0]) ||
@@ -180,7 +200,8 @@ std::size_t ShapeSlot(std::string_view name) {
 void MergeMessage(const OscMessage& message, FrameState& state, Stats& stats,
                   std::uint64_t now_ns) {
     ++stats.messages;
-    const std::string_view address{message.address};
+    std::string scratch;
+    const std::string_view address = CanonicalAddress(message.address, scratch);
     if (address == kGazePointAddress) {
         MergeGazePoint(message, state, stats, now_ns);
         return;
@@ -251,7 +272,7 @@ float Openness(float closed, float squint) {
 } // namespace
 
 void WriteFrame(const FrameState& state, const fgb::kit::ShapeTable& table, FgbFrameSlot* slot,
-                std::uint64_t now_ns) {
+                std::uint64_t now_ns, Stats& stats) {
     slot->attributes |= FGB_ATTR_EXPRESSION;
     for (std::size_t i = 0; i < kShapeSlots; ++i) {
         const float value = state.shapes[i];
@@ -294,6 +315,26 @@ void WriteFrame(const FrameState& state, const fgb::kit::ShapeTable& table, FgbF
     }
     const float length = std::sqrt(squared);
     const float direction[3] = {gx / length, gy / length, gz / length};
+
+    // 可信度闸门：/sl/eyeTrackedGazePoint 的坐标系 Valve 没有公开，本模块按
+    // 「头部局部、-Z 向前」解释。假设一旦不成立（原点在房间/地面、+Z 向前、
+    // 或干脆是个屏幕坐标），归一化出来的方向会常年贴着 ±90°~±180°，落到下游
+    // 就是「眼动输出只有 0 和 1，没有中间值」。人眼转不到 60° 以外，所以超出
+    // 就说明这不是一条可信的眼动数据：不置方向位，把原始值记进 stats 等日志。
+    // 单位向量的 y 理论上就在 [-1,1]，夹一下只是防浮点误差把 asin 喂成 NaN。
+    const float dir_y     = direction[1] > 1.0f ? 1.0f
+                            : (direction[1] < -1.0f ? -1.0f : direction[1]);
+    const float yaw_deg   = std::atan2(direction[0], -direction[2]) * kRadToDeg;
+    const float pitch_deg = std::asin(dir_y) * kRadToDeg;
+    if (std::fabs(yaw_deg) > kMaxGazeAngleDeg || std::fabs(pitch_deg) > kMaxGazeAngleDeg) {
+        ++stats.gaze_rejected;
+        stats.reject_point[0] = gx;
+        stats.reject_point[1] = gy;
+        stats.reject_point[2] = gz;
+        stats.reject_yaw_deg   = yaw_deg;
+        stats.reject_pitch_deg = pitch_deg;
+        return;
+    }
 
     slot->attributes |= FGB_ATTR_LEFT_GAZE | FGB_ATTR_RIGHT_GAZE | FGB_ATTR_COMBINED_GAZE;
     slot->left_eye.gaze_dir[0] = direction[0];

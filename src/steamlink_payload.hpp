@@ -43,6 +43,15 @@ struct Stats {
     std::size_t unknown = 0;        // 未知地址，忽略并计数
     std::size_t malformed = 0;      // 参数缺失或类型不对
     std::string first_unknown;      // 第一条未知地址，日志用
+
+    // 注视方向超出人眼可达范围而被丢弃的帧数。这种数据只可能来自坐标系假设
+    // 不成立（原点不在头部、+Z 朝前、或根本是别的东西），不能拿去驱动眼球。
+    std::size_t gaze_rejected = 0;
+    // 最近一次被丢弃的原始值与按 -Z 向前推出的角度，日志用它定位是哪种假设错了。
+    // 纯诊断，不参与数据通路。
+    float reject_point[3] = {0.0f, 0.0f, 0.0f};
+    float reject_yaw_deg = 0.0f;
+    float reject_pitch_deg = 0.0f;
 };
 
 // 解析一个 UDP 数据报（单消息或 #bundle，允许多条消息）并合并进 state。
@@ -61,9 +70,12 @@ void DeclareTargets(fgb::kit::ShapeTable& table);
 // 写表情 + 睁眼度 + 注视方向，并置上对应的 attributes 位。
 // 注视点不可用（没收到 /sl/eyeTrackedGazePoint、参数不足、含 NaN/Inf/零向量，
 // 或距上次有效注视超过 500ms）时不置任何方向位——绝不伪造或沿用旧方向。
+// 反推出的俯仰/偏航超出人眼可达范围（kMaxGazeAngleDeg）同样不置方向位，只计
+// stats.gaze_rejected 并把原始值留在 stats 里：宁可这一帧没有眼动，也不能把
+// 眼白顶到眼角。
 // 上游没有 2D 注视点，本模块也从不置 LEFT/RIGHT_POINT 或 POINT_VIEWPORT。
 void WriteFrame(const FrameState& state, const fgb::kit::ShapeTable& table, FgbFrameSlot* slot,
-                std::uint64_t now_ns);
+                std::uint64_t now_ns, Stats& stats);
 
 // 查目标名在 kUnifiedExpressionNames 中的下标；未收录返回 kShapeSlots。
 std::size_t ShapeSlot(std::string_view name);

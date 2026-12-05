@@ -10,6 +10,7 @@
 #include "fgb/kit/module.hpp"
 
 #include <cstdint>
+#include <cstdio>
 #include <string>
 
 namespace {
@@ -17,6 +18,13 @@ namespace {
 constexpr std::uint16_t kDefaultPort = 9015;
 constexpr std::uint64_t kNoDataTimeoutNs = 10ull * 1000ull * 1000ull * 1000ull;
 constexpr std::uint64_t kWarnIntervalNs = 5ull * 1000ull * 1000ull * 1000ull;
+
+// 日志里的浮点数：std::to_string 会给 6 位小数，坐标看不出重点还把长度翻倍。
+std::string Fixed(float value, int decimals) {
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "%.*f", decimals, static_cast<double>(value));
+    return std::string{buffer};
+}
 
 class SteamLinkSource : public fgb::kit::IModuleSource {
 public:
@@ -96,6 +104,23 @@ public:
                       " 条消息参数缺失或类型不对，相关数据按无效处理");
         }
 
+        // 注视方向被判为不可信：把原始注视点写进日志。用户看到的症状是「眼动输出
+        // 只有在 0 和 1 之间跳、没有中间值」，原因就藏在这三个数字里——原点是否在
+        // 头部、+Z 还是 -Z 朝前，一看便知。
+        if (stats_.gaze_rejected != reported_gaze_rejected_ &&
+            (gaze_reject_warn_ns_ == 0 || now_ns - gaze_reject_warn_ns_ >= kWarnIntervalNs)) {
+            gaze_reject_warn_ns_   = now_ns;
+            reported_gaze_rejected_ = stats_.gaze_rejected;
+            host.Warn("Steam Link 注视方向超出人眼范围，已丢弃 " +
+                      std::to_string(stats_.gaze_rejected) + " 帧：原始注视点 (" +
+                      Fixed(stats_.reject_point[0], 3) + ", " +
+                      Fixed(stats_.reject_point[1], 3) + ", " +
+                      Fixed(stats_.reject_point[2], 3) + ")，按「头部局部、-Z 向前」算得 yaw=" +
+                      Fixed(stats_.reject_yaw_deg, 1) + "° pitch=" +
+                      Fixed(stats_.reject_pitch_deg, 1) +
+                      "°。若长期如此，说明 /sl/eyeTrackedGazePoint 的坐标系与本模块假设不符");
+        }
+
         // 收包线程的时间戳可能比本帧 now_ns 晚几微秒（同一 steady_clock 的
         // 线程竞态），取较大值，避免 Kit 里 (now - last) 的无符号下溢。
         const std::uint64_t last_packet_ns = endpoint_.LastPacketNs();
@@ -104,7 +129,7 @@ public:
             return false;
         }
 
-        steamlink::WriteFrame(state_, table_, &slot, now_ns);
+        steamlink::WriteFrame(state_, table_, &slot, now_ns, stats_);
         return true;
     }
 
@@ -123,8 +148,10 @@ private:
     std::uint64_t warn_ns_ = 0;
     std::uint64_t unknown_warn_ns_ = 0;
     std::uint64_t malformed_warn_ns_ = 0;
+    std::uint64_t gaze_reject_warn_ns_ = 0;
     std::size_t reported_unknown_ = 0;
     std::size_t reported_malformed_ = 0;
+    std::size_t reported_gaze_rejected_ = 0;
 };
 
 } // namespace

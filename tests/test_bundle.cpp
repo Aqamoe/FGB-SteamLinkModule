@@ -23,7 +23,9 @@ bool Merge(const std::string& packet, FrameState& state, Stats& stats, std::stri
 }
 
 void Write(const FrameState& state, const ShapeTable& table, FgbFrameSlot* slot) {
-    steamlink::WriteFrame(state, table, slot, kNow);
+    static Stats scratch;
+    scratch = Stats{};
+    steamlink::WriteFrame(state, table, slot, kNow, scratch);
 }
 
 FgbFrameSlot FreshSlot() {

@@ -119,7 +119,9 @@ void Merge(const OscMessage& message, FrameState& state, Stats& stats) {
 }
 
 void Write(const FrameState& state, const ShapeTable& table, FgbFrameSlot* slot) {
-    steamlink::WriteFrame(state, table, slot, kNow);
+    static Stats scratch;
+    scratch = Stats{};
+    steamlink::WriteFrame(state, table, slot, kNow, scratch);
 }
 
 } // namespace
@@ -176,6 +178,77 @@ int main() {
         CHECK((slot.attributes & FGB_ATTR_POINT_VIEWPORT) == 0);
     }
 
+    // ---- Valve 的 Tounge 拼写：真机日志里每帧一条 ToungeTipAlveolar ----
+    // 拼写错误的地址必须落到与正确拼写同一个形状，而不是被当成未知地址刷屏。
+    {
+        FrameState typo{};
+        Stats typo_stats{};
+        Merge(FloatMessage("/sl/xrfb/facew/ToungeTipAlveolar", {0.6f}), typo, typo_stats);
+        CHECK_EQ(typo_stats.unknown, static_cast<std::size_t>(0));
+        CHECK_EQ(typo_stats.mapped, static_cast<std::size_t>(1));
+        CHECK_NEAR(typo.shapes[steamlink::ShapeSlot("TongueCurlUp")], 0.6f, 1e-6);
+
+        // Interdental 两种拼写都是已知地址（UE 无对应形状，只接受不驱动）
+        FrameState interdental{};
+        Stats interdental_stats{};
+        Merge(FloatMessage("/sl/xrfb/facew/ToungeTipInterdental", {0.4f}), interdental,
+              interdental_stats);
+        Merge(FloatMessage("/sl/xrfb/facew/TongueTipInterdental", {0.4f}), interdental,
+              interdental_stats);
+        CHECK_EQ(interdental_stats.unknown, static_cast<std::size_t>(0));
+        CHECK_EQ(interdental_stats.known_ignored, static_cast<std::size_t>(2));
+    }
+
+    // ---- 注视方向的可信度闸门 ----
+    // 坐标系假设不成立时（+Z 朝前 / 原点不在头部），归一化方向会常年贴着 ±90°~±180°，
+    // 下游看到的就是「只有 0 和 1、没有中间值」。这种数据不能拿去驱动眼球。
+    {
+        // +Z 朝前的一条：直看前方却算出 yaw≈180°，必须整帧丢弃
+        FrameState forward{};
+        Stats forward_stats{};
+        Merge(FloatMessage("/sl/eyeTrackedGazePoint", {0.02f, 0.0f, 1.0f}), forward,
+              forward_stats);
+        CHECK(forward.gaze_valid);
+        FgbFrameSlot slot{};
+        slot.struct_size = sizeof(FgbFrameSlot);
+        slot.abi_version = FGB_MODULE_ABI_V2;
+        slot.shape_count = FGB_MAX_SHAPES;
+        steamlink::WriteFrame(forward, table, &slot, kNow, forward_stats);
+        CHECK((slot.attributes & (FGB_ATTR_LEFT_GAZE | FGB_ATTR_RIGHT_GAZE |
+                                  FGB_ATTR_COMBINED_GAZE)) == 0);
+        CHECK_EQ(forward_stats.gaze_rejected, static_cast<std::size_t>(1));
+        CHECK_NEAR(forward_stats.reject_point[2], 1.0f, 1e-6);
+        CHECK(std::fabs(forward_stats.reject_yaw_deg) > 90.0f);
+
+        // 原点在房间地面的一条：眼高 1.6 m、注视点前方 0.9 m，仰角 asin(1.6/1.84)≈60.6°，
+        // 正是「眼睛被顶到眼角、输出常年贴 1」的形态
+        FrameState room{};
+        Stats room_stats{};
+        Merge(FloatMessage("/sl/eyeTrackedGazePoint", {0.0f, 1.6f, -0.9f}), room,
+              room_stats);
+        FgbFrameSlot room_slot{};
+        room_slot.struct_size = sizeof(FgbFrameSlot);
+        room_slot.abi_version = FGB_MODULE_ABI_V2;
+        room_slot.shape_count = FGB_MAX_SHAPES;
+        steamlink::WriteFrame(room, table, &room_slot, kNow, room_stats);
+        CHECK_EQ(room_stats.gaze_rejected, static_cast<std::size_t>(1));
+        CHECK((room_slot.attributes & (FGB_ATTR_LEFT_GAZE | FGB_ATTR_RIGHT_GAZE |
+                                       FGB_ATTR_COMBINED_GAZE)) == 0);
+
+        // 真实眼动（12.5° 偏航）必须照常通过，闸门不能误杀正常数据
+        FrameState normal{};
+        Stats normal_stats{};
+        Merge(FloatMessage("/sl/eyeTrackedGazePoint", {0.2f, 0.0f, -0.9f}), normal,
+              normal_stats);
+        FgbFrameSlot normal_slot{};
+        normal_slot.struct_size = sizeof(FgbFrameSlot);
+        normal_slot.abi_version = FGB_MODULE_ABI_V2;
+        normal_slot.shape_count = FGB_MAX_SHAPES;
+        steamlink::WriteFrame(normal, table, &normal_slot, kNow, normal_stats);
+        CHECK_EQ(normal_stats.gaze_rejected, static_cast<std::size_t>(0));
+        CHECK((normal_slot.attributes & FGB_ATTR_COMBINED_GAZE) != 0);
+    }
+
     // ---- 注视超过 500ms 未更新：停止输出方向，不沿用旧值 ----
     {
         constexpr std::uint64_t t0 = 1'000'000'000ull;
@@ -187,14 +260,14 @@ int main() {
         fresh.struct_size = sizeof(FgbFrameSlot);
         fresh.abi_version = FGB_MODULE_ABI_V2;
         fresh.shape_count = FGB_MAX_SHAPES;
-        steamlink::WriteFrame(state, table, &fresh, t0 + 500ull * 1000ull * 1000ull);
+        steamlink::WriteFrame(state, table, &fresh, t0 + 500ull * 1000ull * 1000ull, stats);
         CHECK((fresh.attributes & FGB_ATTR_COMBINED_GAZE) != 0);  // 恰好 500ms 仍有效
 
         FgbFrameSlot stale{};
         stale.struct_size = sizeof(FgbFrameSlot);
         stale.abi_version = FGB_MODULE_ABI_V2;
         stale.shape_count = FGB_MAX_SHAPES;
-        steamlink::WriteFrame(state, table, &stale, t0 + 501ull * 1000ull * 1000ull);
+        steamlink::WriteFrame(state, table, &stale, t0 + 501ull * 1000ull * 1000ull, stats);
         CHECK((stale.attributes & (FGB_ATTR_LEFT_GAZE | FGB_ATTR_RIGHT_GAZE |
                                    FGB_ATTR_COMBINED_GAZE)) == 0);
         // 面捕与睁眼度不受注视过期影响
