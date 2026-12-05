@@ -63,6 +63,9 @@ injection, no admin rights.
 
 ```ini
 port = 9015
+# 1 = 每 5 秒打两行 [gaze] 诊断（注视点原始值 / CenterVecFull / Valve 的头像偏转量）。
+# 排查「眼睛不动或乱跳」时打开；平时关掉，正常用户不需要这份噪声。
+gaze_diag = 0
 ```
 
 改完重启引擎，并同步修改 Steam Link 设置里的 OSC 输出端口。未知键会被记录一条警告，

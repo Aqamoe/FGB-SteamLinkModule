@@ -107,6 +107,7 @@ public:
         }
         if (config_loaded) {
             port_ = static_cast<std::uint16_t>(config.GetInt("port", port_));
+            gaze_diag_enabled_ = config.GetInt("gaze_diag", 0) != 0;
             if (!config_error.empty()) {
                 host.Warn("config.ini：" + config_error);
             }
@@ -185,13 +186,11 @@ public:
                       "°。若长期如此，说明 /sl/eyeTrackedGazePoint 的坐标系与本模块假设不符");
         }
 
-        // 眼动诊断：每 5 秒一行，把同一份眼动的三种编码并排打出来。
-        // 只看「注视点」永远分不清坐标系；同一帧里的头像参数（Valve 自己算好的
-        // 归一化偏转）和 CenterVecFull（疑似视线单位向量）就是标尺：
-        //   · 头像参数随眼睛平滑变化，而注视点算出的角度常年 >30° → 原点不在头部
-        //   · normalize(注视点) 与 CenterVecFull 差得远 → 注视点不是头部局部的射线
-        // 这条日志是临时诊断，坐标系确认后改成 debug 开关或删掉。
-        if (now_ns - gaze_diag_ns_ >= kGazeDiagIntervalNs) {
+        // 眼动诊断：把同一份眼动的三种编码并排打出来（config.ini 的 gaze_diag = 1 才开）。
+        // 坐标系的疑问在 2026-12-05 已经用这几行查清了——注视点是单位向量、-Z 朝前，
+        // 与 Valve 自己的 LeftEyeX/Y 严格成比例，模块侧没错。留着是为了下次协议变化时
+        // 不必再发一版诊断版，但默认关掉：2 行 / 5 s 对正常用户只是噪声。
+        if (gaze_diag_enabled_ && now_ns - gaze_diag_ns_ >= kGazeDiagIntervalNs) {
             gaze_diag_ns_ = now_ns;
             const std::size_t published = stats_.gaze_published - reported_gaze_published_;
             const std::size_t frames    = stats_.frames - reported_frames_;
@@ -232,6 +231,7 @@ private:
     std::size_t reported_unknown_ = 0;
     std::size_t reported_malformed_ = 0;
     std::size_t reported_gaze_rejected_ = 0;
+    bool gaze_diag_enabled_ = false;
     std::uint64_t gaze_diag_ns_ = 0;
     std::size_t reported_gaze_published_ = 0;
     std::size_t reported_frames_ = 0;
