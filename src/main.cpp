@@ -109,7 +109,7 @@ public:
         // 头部、+Z 还是 -Z 朝前，一看便知。
         if (stats_.gaze_rejected != reported_gaze_rejected_ &&
             (gaze_reject_warn_ns_ == 0 || now_ns - gaze_reject_warn_ns_ >= kWarnIntervalNs)) {
-            gaze_reject_warn_ns_   = now_ns;
+            gaze_reject_warn_ns_    = now_ns;
             reported_gaze_rejected_ = stats_.gaze_rejected;
             host.Warn("Steam Link 注视方向超出人眼范围，已丢弃 " +
                       std::to_string(stats_.gaze_rejected) + " 帧：原始注视点 (" +
