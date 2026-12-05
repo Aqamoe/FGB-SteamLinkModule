@@ -2,7 +2,7 @@
 
 遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本。
 
-## [0.1.4] - 未发布
+## [0.1.4] - 2026-12-05
 ### 变更
 - `[gaze]` 诊断行默认关闭，改成 `config.ini` 的 `gaze_diag = 1` 才输出。坐标系的疑问
   2026-12-05 已经查清（注视点是单位向量、-Z 朝前，与 Valve 自己的 `LeftEyeX/Y`
